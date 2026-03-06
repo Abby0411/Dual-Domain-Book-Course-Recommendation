@@ -1,0 +1,2159 @@
+python -m venv venv
+venv\Scripts\activate
+pip install pandas numpy sentence-transformers scikit-learn
+python gnn_cross_domain_recommender.py
+
+
+
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import HeteroData
+from torch_geometric.nn import HeteroConv, SAGEConv, Linear
+import pandas as pd
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+import warnings
+warnings.filterwarnings('ignore')
+
+class CrossDomainGNNRecommender:
+    def __init__(self, embedding_model='all-MiniLM-L6-v2', similarity_threshold=0.3):
+        self.embedding_model = embedding_model
+        self.similarity_threshold = similarity_threshold
+        self.model_sbert = SentenceTransformer(embedding_model)
+        self.model = None
+        self.data = None
+        self.book_id_map = {}
+        self.course_id_map = {}
+        self.user_id_map = {}
+        
+    def clean_title(self, text):
+        """Clean and preprocess text data"""
+        if pd.isna(text) or not isinstance(text, str):
+            return ""
+        return " ".join(str(text).split()).strip()
+    
+    def load_and_preprocess_data(self, books_path="books.csv", courses_path="coursea_data.csv"):
+        print("Loading data...")
+        print("Loading books dataset...")
+        self.books = pd.read_csv(books_path, on_bad_lines='skip', engine='python')
+
+        print("Loading courses dataset...")
+        self.courses = pd.read_csv(courses_path, on_bad_lines='skip', engine='python')
+
+        # Clean and prepare content features
+        self.books['title'] = self.books['title'].fillna("")
+        self.books['authors'] = self.books['authors'].fillna("")
+        self.books['topics'] = (self.books['title'].apply(self.clean_title) + " " +
+                            self.books['authors'].apply(self.clean_title))
+
+        self.courses['course_title'] = self.courses['course_title'].fillna("")
+        self.courses['course_organization'] = self.courses['course_organization'].fillna("")
+        self.courses['topics'] = (self.courses['course_title'].apply(self.clean_title) + " " +
+                                self.courses['course_organization'].apply(self.clean_title))
+
+        # Create ID mappings
+        self.books['bookID'] = range(len(self.books))
+        self.courses['courseID'] = range(len(self.courses))
+
+        self.book_id_map = {bid: i for i, bid in enumerate(self.books['bookID'])}
+        self.course_id_map = {cid: i for i, cid in enumerate(self.courses['courseID'])}
+
+        print(f"Loaded {len(self.books)} books and {len(self.courses)} courses")
+
+        
+    def create_cross_domain_edges(self):
+        """Create cross-domain edges between books and courses based on content similarity"""
+        print("Creating cross-domain edges...")
+        
+        # Create TF-IDF vectors for similarity computation
+        vectorizer = TfidfVectorizer(max_features=1000, stop_words='english', lowercase=True)
+        
+        # Combine all topics for fitting
+        all_topics = list(self.books['topics']) + list(self.courses['topics'])
+        vectorizer.fit(all_topics)
+        
+        # Transform books and courses
+        book_vectors = vectorizer.transform(self.books['topics'])
+        course_vectors = vectorizer.transform(self.courses['topics'])
+        
+        # Compute cosine similarity
+        similarity_matrix = cosine_similarity(book_vectors, course_vectors)
+        
+        # Create edges based on similarity threshold
+        book_course_edges = []
+        for i in range(len(self.books)):
+            for j in range(len(self.courses)):
+                if similarity_matrix[i, j] > self.similarity_threshold:
+                    book_course_edges.append({
+                        'bookID': i, 
+                        'courseID': j, 
+                        'similarity': similarity_matrix[i, j]
+                    })
+        
+        self.edges_bc = pd.DataFrame(book_course_edges)
+        print(f"Created {len(self.edges_bc)} cross-domain edges")
+        
+    def simulate_user_interactions(self, num_users=1000):
+        """Simulate user interactions with books and courses"""
+        print("Simulating user interactions...")
+        
+        np.random.seed(42)
+        
+        # Create synthetic users
+        user_book_edges = []
+        user_course_edges = []
+        
+        for user_id in range(num_users):
+            # Each user interacts with 3-15 books
+            num_book_interactions = np.random.randint(3, 16)
+            book_ids = np.random.choice(self.books['bookID'], num_book_interactions, replace=False)
+            
+            for book_id in book_ids:
+                user_book_edges.append({'userID': user_id, 'bookID': book_id})
+            
+            # Each user interacts with 1-8 courses
+            num_course_interactions = np.random.randint(1, 9)
+            course_ids = np.random.choice(self.courses['courseID'], num_course_interactions, replace=False)
+            
+            for course_id in course_ids:
+                user_course_edges.append({'userID': user_id, 'courseID': course_id})
+        
+        self.edges_ub = pd.DataFrame(user_book_edges)
+        self.edges_uc = pd.DataFrame(user_course_edges)
+        
+        # Create user ID mapping
+        all_users = set(self.edges_ub['userID']).union(set(self.edges_uc['userID']))
+        self.user_id_map = {uid: i for i, uid in enumerate(sorted(all_users))}
+        
+        print(f"Created {len(self.edges_ub)} user-book and {len(self.edges_uc)} user-course interactions")
+        
+    def create_embeddings(self):
+        """Create embeddings for books and courses"""
+        print("Creating embeddings...")
+        
+        # Create content embeddings
+        book_topics = self.books['topics'].tolist()
+        course_topics = self.courses['topics'].tolist()
+        
+        book_emb = torch.tensor(
+            self.model_sbert.encode(book_topics, show_progress_bar=True, batch_size=32), 
+            dtype=torch.float32
+        )
+        course_emb = torch.tensor(
+            self.model_sbert.encode(course_topics, show_progress_bar=True, batch_size=32), 
+            dtype=torch.float32
+        )
+        
+        # Create simple user embeddings (learnable)
+        num_users = len(self.user_id_map)
+        user_emb = torch.randn(num_users, 64, dtype=torch.float32) * 0.1
+        
+        return book_emb, course_emb, user_emb
+        
+    def build_hetero_graph(self):
+        """Build heterogeneous graph"""
+        print("Building heterogeneous graph...")
+        
+        # Create embeddings
+        book_emb, course_emb, user_emb = self.create_embeddings()
+        
+        # Initialize HeteroData
+        self.data = HeteroData()
+        
+        # Set node features
+        self.data['book'].x = book_emb
+        self.data['course'].x = course_emb
+        self.data['user'].x = user_emb
+        
+        # User-book edges
+        if len(self.edges_ub) > 0:
+            self.data['user', 'reads', 'book'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_ub['userID']],
+                [self.book_id_map[b] for b in self.edges_ub['bookID']]
+            ], dtype=torch.long)
+        
+        # User-course edges
+        if len(self.edges_uc) > 0:
+            self.data['user', 'takes', 'course'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_uc['userID']],
+                [self.course_id_map[c] for c in self.edges_uc['courseID']]
+            ], dtype=torch.long)
+        
+        # Cross-domain book-course edges
+        if len(self.edges_bc) > 0:
+            self.data['book', 'related', 'course'].edge_index = torch.tensor([
+                [self.book_id_map[b] for b in self.edges_bc['bookID']],
+                [self.course_id_map[c] for c in self.edges_bc['courseID']]
+            ], dtype=torch.long)
+            
+            # Add reverse edges for bidirectional relationships
+            self.data['course', 'related', 'book'].edge_index = torch.tensor([
+                [self.course_id_map[c] for c in self.edges_bc['courseID']],
+                [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            ], dtype=torch.long)
+        
+        print(f"Graph created with {len(self.data.node_types)} node types and {len(self.data.edge_types)} edge types")
+        
+    def train_model(self, hidden_channels=128, out_channels=64, epochs=50, lr=0.001):
+        """Train the heterogeneous GNN model"""
+        print("Training model...")
+        
+        # Initialize model
+        self.model = HeteroRecommender(
+            hidden_channels=hidden_channels, 
+            out_channels=out_channels,
+            node_types=self.data.node_types,
+            edge_types=self.data.edge_types
+        )
+        
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-5)
+        
+        # Training loop
+        self.model.train()
+        for epoch in range(epochs):
+            optimizer.zero_grad()
+            
+            # Forward pass
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+            
+            # Compute reconstruction loss for existing edges
+            loss = self.compute_reconstruction_loss(out)
+            
+            loss.backward()
+            optimizer.step()
+            
+            if (epoch + 1) % 10 == 0:
+                print(f"Epoch {epoch+1}/{epochs}, Loss: {loss.item():.4f}")
+        
+        print("Training completed!")
+        
+    def compute_reconstruction_loss(self, embeddings):
+        """Compute reconstruction loss for existing edges"""
+        total_loss = 0.0
+        
+        # Book-Course reconstruction loss
+        if len(self.edges_bc) > 0:
+            book_embs = embeddings['book']
+            course_embs = embeddings['course']
+            
+            # Positive samples
+            pos_book_idx = [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            pos_course_idx = [self.course_id_map[c] for c in self.edges_bc['courseID']]
+            
+            pos_scores = torch.sum(book_embs[pos_book_idx] * course_embs[pos_course_idx], dim=1)
+            
+            # Negative samples
+            neg_book_idx = torch.randint(0, len(self.books), (len(pos_book_idx),))
+            neg_course_idx = torch.randint(0, len(self.courses), (len(pos_course_idx),))
+            
+            neg_scores = torch.sum(book_embs[neg_book_idx] * course_embs[neg_course_idx], dim=1)
+            
+            # Binary cross entropy loss
+            pos_loss = F.binary_cross_entropy_with_logits(pos_scores, torch.ones_like(pos_scores))
+            neg_loss = F.binary_cross_entropy_with_logits(neg_scores, torch.zeros_like(neg_scores))
+            
+            total_loss += (pos_loss + neg_loss)
+        
+        return total_loss
+        
+    def recommend_courses_for_book(self, book_title_query, top_k=5):
+        """Recommend courses for a given book"""
+        self.model.eval()
+        
+        # Find matching books
+        mask = self.books['title'].str.contains(book_title_query, case=False, na=False, regex=False)
+        matching_books = self.books[mask]
+        
+        if len(matching_books) == 0:
+            print(f"No books found matching '{book_title_query}'")
+            return
+            
+        book_idx = matching_books.index[0]
+        book_title = matching_books.iloc[0]['title']
+        
+        # Get embeddings
+        with torch.no_grad():
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+            
+            book_emb = out['book'][book_idx]
+            course_embs = out['course']
+            
+            # Compute similarities
+            similarities = torch.matmul(book_emb, course_embs.T)
+            top_indices = torch.topk(similarities, min(top_k, len(self.courses))).indices
+            
+        print(f"\n📚 Book: {book_title}")
+        print(f"📋 Top {top_k} recommended courses:")
+        print("-" * 60)
+        
+        for i, idx in enumerate(top_indices):
+            course = self.courses.iloc[idx]
+            score = similarities[idx].item()
+            print(f"{i+1}. {course['course_title']}")
+            print(f"   Organization: {course['course_organization']}")
+            print(f"   Rating: {course.get('course_rating', 'N/A')}")
+            print(f"   Similarity Score: {score:.3f}")
+            print()
+            
+    def recommend_books_for_course(self, course_title_query, top_k=5):
+        """Recommend books for a given course"""
+        self.model.eval()
+        
+        # Find matching courses
+        mask = self.courses['course_title'].str.contains(course_title_query, case=False, na=False, regex=False)
+        matching_courses = self.courses[mask]
+        
+        if len(matching_courses) == 0:
+            print(f"No courses found matching '{course_title_query}'")
+            return
+            
+        course_idx = matching_courses.index[0]
+        course_title = matching_courses.iloc[0]['course_title']
+        
+        # Get embeddings
+        with torch.no_grad():
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+            
+            course_emb = out['course'][course_idx]
+            book_embs = out['book']
+            
+            # Compute similarities
+            similarities = torch.matmul(course_emb, book_embs.T)
+            top_indices = torch.topk(similarities, min(top_k, len(self.books))).indices
+            
+        print(f"\n🎓 Course: {course_title}")
+        print(f"📚 Top {top_k} recommended books:")
+        print("-" * 60)
+        
+        for i, idx in enumerate(top_indices):
+            book = self.books.iloc[idx]
+            score = similarities[idx].item()
+            print(f"{i+1}. {book['title']}")
+            print(f"   Author: {book['authors']}")
+            print(f"   Rating: {book.get('average_rating', 'N/A')}")
+            print(f"   Similarity Score: {score:.3f}")
+            print()
+
+class HeteroRecommender(torch.nn.Module):
+    def __init__(self, hidden_channels, out_channels, node_types, edge_types):
+        super().__init__()
+        
+        # Define convolution layers for each edge type
+        conv_dict_1 = {}
+        conv_dict_2 = {}
+        
+        for edge_type in edge_types:
+            conv_dict_1[edge_type] = SAGEConv((-1, -1), hidden_channels)
+            conv_dict_2[edge_type] = SAGEConv((-1, -1), out_channels)
+        
+        self.conv1 = HeteroConv(conv_dict_1, aggr='sum')
+        self.conv2 = HeteroConv(conv_dict_2, aggr='sum')
+        
+        # Linear layers for different node types
+        self.lins = torch.nn.ModuleDict()
+        for node_type in node_types:
+            self.lins[node_type] = Linear(-1, out_channels)
+    
+    def forward(self, x_dict, edge_index_dict):
+        # First convolution
+        x_dict = self.conv1(x_dict, edge_index_dict)
+        x_dict = {key: F.relu(x) for key, x in x_dict.items()}
+        x_dict = {key: F.dropout(x, p=0.2, training=self.training) for key, x in x_dict.items()}
+        
+        # Second convolution
+        x_dict = self.conv2(x_dict, edge_index_dict)
+        
+        # Apply linear transformation
+        for node_type, x in x_dict.items():
+            x_dict[node_type] = self.lins[node_type](x)
+        
+        return x_dict
+
+def main():
+    """Main function to run the recommendation system"""
+    print("Cross-Domain GNN Recommendation System")
+    print("=" * 50)
+    
+    # Initialize recommender
+    recommender = CrossDomainGNNRecommender(similarity_threshold=0.2)
+    
+    # Load and preprocess data
+    recommender.load_and_preprocess_data()
+    
+    # Create cross-domain relationships
+    recommender.create_cross_domain_edges()
+    
+    # Simulate user interactions
+    recommender.simulate_user_interactions(num_users=500)
+    
+    # Build graph
+    recommender.build_hetero_graph()
+    
+    # Train model
+    recommender.train_model(epochs=30)
+    
+    # Example recommendations
+    print("\n" + "="*50)
+    print("EXAMPLE RECOMMENDATIONS")
+    print("="*50)
+    
+    # Recommend courses for Harry Potter books
+    recommender.recommend_courses_for_book("Harry Potter", top_k=5)
+    
+    # Recommend books for data science courses
+    recommender.recommend_books_for_course("Data Science", top_k=5)
+    
+    return recommender
+
+if __name__ == "__main__":
+    recommender = main()
+
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import HeteroData
+from torch_geometric.nn import HeteroConv, SAGEConv, Linear
+import pandas as pd
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+import warnings
+warnings.filterwarnings('ignore')
+
+
+class CrossDomainGNNRecommender:
+    def __init__(self, embedding_model='all-MiniLM-L6-v2', similarity_threshold=0.3):
+        self.embedding_model = embedding_model
+        self.similarity_threshold = similarity_threshold
+        self.model_sbert = SentenceTransformer(embedding_model)
+        self.model = None
+        self.data = None
+        self.book_id_map = {}
+        self.course_id_map = {}
+        self.user_id_map = {}
+
+    def clean_title(self, text):
+        """Clean and preprocess text data"""
+        if pd.isna(text) or not isinstance(text, str):
+            return ""
+        return " ".join(str(text).split()).strip()
+
+    def load_and_preprocess_data(self, books_path="books.csv", courses_path="coursea_data.csv"):
+        print("Loading data...")
+        print("Loading books dataset...")
+        self.books = pd.read_csv(books_path, on_bad_lines='skip', engine='python')
+
+        print("Loading courses dataset...")
+        self.courses = pd.read_csv(courses_path, on_bad_lines='skip', engine='python')
+
+        # Clean and prepare content features
+        self.books['title'] = self.books['title'].fillna("")
+        self.books['authors'] = self.books['authors'].fillna("")
+        self.books['topics'] = (self.books['title'].apply(self.clean_title) + " " + 
+                               self.books['authors'].apply(self.clean_title))
+
+        self.courses['course_title'] = self.courses['course_title'].fillna("")
+        self.courses['course_organization'] = self.courses['course_organization'].fillna("")
+        self.courses['topics'] = (self.courses['course_title'].apply(self.clean_title) + " " + 
+                                 self.courses['course_organization'].apply(self.clean_title))
+
+        # Create ID mappings
+        self.books['bookID'] = range(len(self.books))
+        self.courses['courseID'] = range(len(self.courses))
+
+        self.book_id_map = {bid: i for i, bid in enumerate(self.books['bookID'])}
+        self.course_id_map = {cid: i for i, cid in enumerate(self.courses['courseID'])}
+
+        print(f"Loaded {len(self.books)} books and {len(self.courses)} courses")
+
+    def create_cross_domain_edges(self):
+        print("Creating cross-domain edges...")
+
+        vectorizer = TfidfVectorizer(max_features=1000, stop_words='english', lowercase=True)
+
+        all_topics = list(self.books['topics']) + list(self.courses['topics'])
+        vectorizer.fit(all_topics)
+
+        book_vectors = vectorizer.transform(self.books['topics'])
+        course_vectors = vectorizer.transform(self.courses['topics'])
+
+        similarity_matrix = cosine_similarity(book_vectors, course_vectors)
+
+        book_course_edges = []
+        for i in range(len(self.books)):
+            for j in range(len(self.courses)):
+                if similarity_matrix[i, j] > self.similarity_threshold:
+                    book_course_edges.append({
+                        'bookID': i,
+                        'courseID': j,
+                        'similarity': similarity_matrix[i, j]
+                    })
+
+        self.edges_bc = pd.DataFrame(book_course_edges)
+        print(f"Created {len(self.edges_bc)} cross-domain edges")
+
+    def simulate_user_interactions(self, num_users=1000):
+        print("Simulating user interactions...")
+
+        np.random.seed(42)
+
+        user_book_edges = []
+        user_course_edges = []
+
+        for user_id in range(num_users):
+            num_book_interactions = np.random.randint(3, 16)
+            book_ids = np.random.choice(self.books['bookID'], num_book_interactions, replace=False)
+
+            for book_id in book_ids:
+                user_book_edges.append({'userID': user_id, 'bookID': book_id})
+
+            num_course_interactions = np.random.randint(1, 9)
+            course_ids = np.random.choice(self.courses['courseID'], num_course_interactions, replace=False)
+
+            for course_id in course_ids:
+                user_course_edges.append({'userID': user_id, 'courseID': course_id})
+
+        self.edges_ub = pd.DataFrame(user_book_edges)
+        self.edges_uc = pd.DataFrame(user_course_edges)
+
+        all_users = set(self.edges_ub['userID']).union(set(self.edges_uc['userID']))
+        self.user_id_map = {uid: i for i, uid in enumerate(sorted(all_users))}
+
+        print(f"Created {len(self.edges_ub)} user-book and {len(self.edges_uc)} user-course interactions")
+
+    def create_embeddings(self):
+        print("Creating embeddings...")
+
+        book_topics = self.books['topics'].tolist()
+        course_topics = self.courses['topics'].tolist()
+
+        book_emb = torch.tensor(
+            self.model_sbert.encode(book_topics, show_progress_bar=True, batch_size=32),
+            dtype=torch.float32
+        )
+        course_emb = torch.tensor(
+            self.model_sbert.encode(course_topics, show_progress_bar=True, batch_size=32),
+            dtype=torch.float32
+        )
+
+        num_users = len(self.user_id_map)
+        user_emb = torch.randn(num_users, 64, dtype=torch.float32) * 0.1
+
+        return book_emb, course_emb, user_emb
+
+    def build_hetero_graph(self):
+        print("Building heterogeneous graph...")
+
+        book_emb, course_emb, user_emb = self.create_embeddings()
+
+        self.data = HeteroData()
+
+        self.data['book'].x = book_emb
+        self.data['course'].x = course_emb
+        self.data['user'].x = user_emb
+
+        if len(self.edges_ub) > 0:
+            self.data['user', 'reads', 'book'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_ub['userID']],
+                [self.book_id_map[b] for b in self.edges_ub['bookID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_uc) > 0:
+            self.data['user', 'takes', 'course'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_uc['userID']],
+                [self.course_id_map[c] for c in self.edges_uc['courseID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_bc) > 0:
+            self.data['book', 'related', 'course'].edge_index = torch.tensor([
+                [self.book_id_map[b] for b in self.edges_bc['bookID']],
+                [self.course_id_map[c] for c in self.edges_bc['courseID']]
+            ], dtype=torch.long)
+
+            # Add reverse edges for bidirectional relations
+            self.data['course', 'related', 'book'].edge_index = torch.tensor([
+                [self.course_id_map[c] for c in self.edges_bc['courseID']],
+                [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            ], dtype=torch.long)
+
+        # Add reverse edges for user->book and user->course
+        if len(self.edges_ub) > 0:
+            self.data['book', 'rev_reads', 'user'].edge_index = self.data['user', 'reads', 'book'].edge_index.flip(0)
+        if len(self.edges_uc) > 0:
+            self.data['course', 'rev_takes', 'user'].edge_index = self.data['user', 'takes', 'course'].edge_index.flip(0)
+
+        # Add self-loop edges for users to avoid None features during aggregation
+        if len(self.user_id_map) > 0:
+            num_users = len(self.user_id_map)
+            self.data['user', 'self_loop', 'user'].edge_index = torch.stack([torch.arange(num_users), torch.arange(num_users)])
+
+        print(f"Graph created with {len(self.data.node_types)} node types and {len(self.data.edge_types)} edge types")
+
+    def train_model(self, hidden_channels=128, out_channels=64, epochs=50, lr=0.001):
+        print("Training model...")
+
+        self.model = HeteroRecommender(
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            node_types=self.data.node_types,
+            edge_types=self.data.edge_types
+        )
+
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-5)
+
+        self.model.train()
+        for epoch in range(epochs):
+            optimizer.zero_grad()
+
+            # Debug print for node features before forward
+            print("Node features shape before forward pass:")
+            for nt, feat in self.data.x_dict.items():
+                print(f"  {nt}: {feat.shape if feat is not None else 'MISSING'}")
+
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            loss = self.compute_reconstruction_loss(out)
+
+            loss.backward()
+            optimizer.step()
+
+            if (epoch + 1) % 10 == 0:
+                print(f"Epoch {epoch + 1}/{epochs}, Loss: {loss.item():.4f}")
+
+        print("Training completed!")
+
+    def compute_reconstruction_loss(self, embeddings):
+        total_loss = 0.0
+
+        if len(self.edges_bc) > 0:
+            book_embs = embeddings['book']
+            course_embs = embeddings['course']
+
+            pos_book_idx = [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            pos_course_idx = [self.course_id_map[c] for c in self.edges_bc['courseID']]
+
+            pos_scores = torch.sum(book_embs[pos_book_idx] * course_embs[pos_course_idx], dim=1)
+
+            neg_book_idx = torch.randint(0, len(self.books), (len(pos_book_idx),))
+            neg_course_idx = torch.randint(0, len(self.courses), (len(pos_course_idx),))
+
+            neg_scores = torch.sum(book_embs[neg_book_idx] * course_embs[neg_course_idx], dim=1)
+
+            pos_loss = F.binary_cross_entropy_with_logits(pos_scores, torch.ones_like(pos_scores))
+            neg_loss = F.binary_cross_entropy_with_logits(neg_scores, torch.zeros_like(neg_scores))
+
+            total_loss += (pos_loss + neg_loss)
+
+        return total_loss
+
+    def recommend_courses_for_book(self, book_title_query, top_k=5):
+        self.model.eval()
+
+        mask = self.books['title'].str.contains(book_title_query, case=False, na=False, regex=False)
+        matching_books = self.books[mask]
+
+        if len(matching_books) == 0:
+            print(f"No books found matching '{book_title_query}'")
+            return
+
+    book_idx = matching_books.index[0]
+    book_title = matching_books.iloc[0]['title']
+
+    with torch.no_grad():
+        out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+        book_emb = out['book'][book_idx]
+        course_embs = out['course']
+
+        similarities = torch.matmul(book_emb, course_embs.T)
+        top_indices = torch.topk(similarities, min(top_k, len(self.courses))).indices
+
+    print(f"\n📚 Book: {book_title}")
+    print(f"📋 Top {top_k} recommended courses:")
+    print("-" * 60)
+
+    for i, idx in enumerate(top_indices):
+        course = self.courses.iloc[idx.item()]
+        score = similarities[idx].item()
+        print(f"{i + 1}. {course['course_title']}")
+        print(f"   Organization: {course['course_organization']}")
+        print(f"   Rating: {course.get('course_rating', 'N/A')}")
+        print(f"   Similarity Score: {score:.3f}")
+        print()
+
+def recommend_books_for_course(self, course_title_query, top_k=5):
+    self.model.eval()
+
+    mask = self.courses['course_title'].str.contains(course_title_query, case=False, na=False, regex=False)
+    matching_courses = self.courses[mask]
+
+    if len(matching_courses) == 0:
+        print(f"No courses found matching '{course_title_query}'")
+        return
+
+    course_idx = matching_courses.index[0]  # Safely get first integer index
+    course_title = matching_courses.iloc['course_title']
+
+    with torch.no_grad():
+        out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+        course_emb = out['course'][course_idx]
+        book_embs = out['book']
+
+        similarities = torch.matmul(course_emb, book_embs.T)
+        top_indices = torch.topk(similarities, min(top_k, len(self.books))).indices
+
+    print(f"\n🎓 Course: {course_title}")
+    print(f"📚 Top {top_k} recommended books:")
+    print("-" * 60)
+
+    for i, idx in enumerate(top_indices):
+        book = self.books.iloc[idx.item()]  # Convert tensor scalar to int
+        score = similarities[idx].item()
+        print(f"{i + 1}. {book['title']}")
+        print(f"   Author: {book['authors']}")
+        print(f"   Rating: {book.get('average_rating', 'N/A')}")
+        print(f"   Similarity Score: {score:.3f}")
+        print()
+
+class HeteroRecommender(torch.nn.Module):
+    def __init__(self, hidden_channels, out_channels, node_types, edge_types):
+        super().__init__()
+
+        conv_dict_1 = {}
+        conv_dict_2 = {}
+
+        for edge_type in edge_types:
+            conv_dict_1[edge_type] = SAGEConv((-1, -1), hidden_channels)
+            conv_dict_2[edge_type] = SAGEConv((-1, -1), out_channels)
+
+        self.conv1 = HeteroConv(conv_dict_1, aggr='sum')
+        self.conv2 = HeteroConv(conv_dict_2, aggr='sum')
+
+        self.lins = torch.nn.ModuleDict()
+        for node_type in node_types:
+            self.lins[node_type] = Linear(-1, out_channels)
+
+    def forward(self, x_dict, edge_index_dict):
+        x_dict = self.conv1(x_dict, edge_index_dict)
+        x_dict = {k: F.relu(x) for k, x in x_dict.items()}
+        x_dict = {k: F.dropout(x, p=0.2, training=self.training) for k, x in x_dict.items()}
+
+        x_dict = self.conv2(x_dict, edge_index_dict)
+
+        for node_type, x in x_dict.items():
+            x_dict[node_type] = self.lins[node_type](x)
+
+        return x_dict
+
+
+def main():
+    print("Cross-Domain GNN Recommendation System")
+    print("=" * 50)
+
+    recommender = CrossDomainGNNRecommender(similarity_threshold=0.2)
+
+    recommender.load_and_preprocess_data()
+
+    recommender.create_cross_domain_edges()
+
+    recommender.simulate_user_interactions(num_users=500)
+
+    recommender.build_hetero_graph()
+
+    recommender.train_model(epochs=30)
+
+    print("\n" + "=" * 50)
+    print("EXAMPLE RECOMMENDATIONS")
+    print("=" * 50)
+
+    recommender.recommend_courses_for_book("Harry Potter", top_k=5)
+
+    recommender.recommend_books_for_course("Data Science", top_k=5)
+
+    return recommender
+
+
+if __name__ == "__main__":
+    recommender = main()
+
+
+HR@10 and NDC@10, RMSE, MME
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import HeteroData
+from torch_geometric.nn import HeteroConv, SAGEConv, Linear
+import pandas as pd
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+import warnings
+warnings.filterwarnings('ignore')
+
+
+class CrossDomainGNNRecommender:
+    def __init__(self, embedding_model='all-MiniLM-L6-v2', similarity_threshold=0.3):
+        self.embedding_model = embedding_model
+        self.similarity_threshold = similarity_threshold
+        self.model_sbert = SentenceTransformer(embedding_model)
+        self.model = None
+        self.data = None
+        self.book_id_map = {}
+        self.course_id_map = {}
+        self.user_id_map = {}
+
+    def clean_title(self, text):
+        """Clean and preprocess text data"""
+        if pd.isna(text) or not isinstance(text, str):
+            return ""
+        return " ".join(str(text).split()).strip()
+
+    def load_and_preprocess_data(self, books_path="books.csv", courses_path="coursea_data.csv"):
+        print("Loading data...")
+        print("Loading books dataset...")
+        self.books = pd.read_csv(books_path, on_bad_lines='skip', engine='python')
+
+        print("Loading courses dataset...")
+        self.courses = pd.read_csv(courses_path, on_bad_lines='skip', engine='python')
+
+        # Clean and prepare content features
+        self.books['title'] = self.books['title'].fillna("")
+        self.books['authors'] = self.books['authors'].fillna("")
+        self.books['topics'] = (self.books['title'].apply(self.clean_title) + " " + 
+                               self.books['authors'].apply(self.clean_title))
+
+        self.courses['course_title'] = self.courses['course_title'].fillna("")
+        self.courses['course_organization'] = self.courses['course_organization'].fillna("")
+        self.courses['topics'] = (self.courses['course_title'].apply(self.clean_title) + " " + 
+                                 self.courses['course_organization'].apply(self.clean_title))
+
+        # Create ID mappings
+        self.books['bookID'] = range(len(self.books))
+        self.courses['courseID'] = range(len(self.courses))
+
+        self.book_id_map = {bid: i for i, bid in enumerate(self.books['bookID'])}
+        self.course_id_map = {cid: i for i, cid in enumerate(self.courses['courseID'])}
+
+        print(f"Loaded {len(self.books)} books and {len(self.courses)} courses")
+
+    def create_cross_domain_edges(self):
+        print("Creating cross-domain edges...")
+
+        vectorizer = TfidfVectorizer(max_features=1000, stop_words='english', lowercase=True)
+
+        all_topics = list(self.books['topics']) + list(self.courses['topics'])
+        vectorizer.fit(all_topics)
+
+        book_vectors = vectorizer.transform(self.books['topics'])
+        course_vectors = vectorizer.transform(self.courses['topics'])
+
+        similarity_matrix = cosine_similarity(book_vectors, course_vectors)
+
+        book_course_edges = []
+        for i in range(len(self.books)):
+            for j in range(len(self.courses)):
+                if similarity_matrix[i, j] > self.similarity_threshold:
+                    book_course_edges.append({
+                        'bookID': i,
+                        'courseID': j,
+                        'similarity': similarity_matrix[i, j]
+                    })
+
+        self.edges_bc = pd.DataFrame(book_course_edges)
+        print(f"Created {len(self.edges_bc)} cross-domain edges")
+
+    def simulate_user_interactions(self, num_users=1000):
+        print("Simulating user interactions...")
+
+        np.random.seed(42)
+
+        user_book_edges = []
+        user_course_edges = []
+
+        for user_id in range(num_users):
+            num_book_interactions = np.random.randint(3, 16)
+            book_ids = np.random.choice(self.books['bookID'], num_book_interactions, replace=False)
+
+            for book_id in book_ids:
+                user_book_edges.append({'userID': user_id, 'bookID': book_id})
+
+            num_course_interactions = np.random.randint(1, 9)
+            course_ids = np.random.choice(self.courses['courseID'], num_course_interactions, replace=False)
+
+            for course_id in course_ids:
+                user_course_edges.append({'userID': user_id, 'courseID': course_id})
+
+        self.edges_ub = pd.DataFrame(user_book_edges)
+        self.edges_uc = pd.DataFrame(user_course_edges)
+
+        all_users = set(self.edges_ub['userID']).union(set(self.edges_uc['userID']))
+        self.user_id_map = {uid: i for i, uid in enumerate(sorted(all_users))}
+
+        print(f"Created {len(self.edges_ub)} user-book and {len(self.edges_uc)} user-course interactions")
+
+    def create_embeddings(self):
+        print("Creating embeddings...")
+
+        book_topics = self.books['topics'].tolist()
+        course_topics = self.courses['topics'].tolist()
+
+        book_emb = torch.tensor(
+            self.model_sbert.encode(book_topics, show_progress_bar=True, batch_size=32),
+            dtype=torch.float32
+        )
+        course_emb = torch.tensor(
+            self.model_sbert.encode(course_topics, show_progress_bar=True, batch_size=32),
+            dtype=torch.float32
+        )
+
+        num_users = len(self.user_id_map)
+        user_emb = torch.randn(num_users, 64, dtype=torch.float32) * 0.1
+
+        return book_emb, course_emb, user_emb
+
+    def build_hetero_graph(self):
+        print("Building heterogeneous graph...")
+
+        book_emb, course_emb, user_emb = self.create_embeddings()
+
+        self.data = HeteroData()
+
+        self.data['book'].x = book_emb
+        self.data['course'].x = course_emb
+        self.data['user'].x = user_emb
+
+        if len(self.edges_ub) > 0:
+            self.data['user', 'reads', 'book'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_ub['userID']],
+                [self.book_id_map[b] for b in self.edges_ub['bookID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_uc) > 0:
+            self.data['user', 'takes', 'course'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_uc['userID']],
+                [self.course_id_map[c] for c in self.edges_uc['courseID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_bc) > 0:
+            self.data['book', 'related', 'course'].edge_index = torch.tensor([
+                [self.book_id_map[b] for b in self.edges_bc['bookID']],
+                [self.course_id_map[c] for c in self.edges_bc['courseID']]
+            ], dtype=torch.long)
+
+            # Add reverse edges for bidirectional relations
+            self.data['course', 'related', 'book'].edge_index = torch.tensor([
+                [self.course_id_map[c] for c in self.edges_bc['courseID']],
+                [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            ], dtype=torch.long)
+
+        # Add reverse edges for user->book and user->course
+        if len(self.edges_ub) > 0:
+            self.data['book', 'rev_reads', 'user'].edge_index = self.data['user', 'reads', 'book'].edge_index.flip(0)
+        if len(self.edges_uc) > 0:
+            self.data['course', 'rev_takes', 'user'].edge_index = self.data['user', 'takes', 'course'].edge_index.flip(0)
+
+        # Add self-loop edges for users
+        if len(self.user_id_map) > 0:
+            num_users = len(self.user_id_map)
+            self.data['user', 'self_loop', 'user'].edge_index = torch.stack([torch.arange(num_users), torch.arange(num_users)])
+
+        print(f"Graph created with {len(self.data.node_types)} node types and {len(self.data.edge_types)} edge types")
+
+    def train_model(self, hidden_channels=128, out_channels=64, epochs=50, lr=0.001):
+        print("Training model...")
+
+        self.model = HeteroRecommender(
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            node_types=self.data.node_types,
+            edge_types=self.data.edge_types
+        )
+
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-5)
+
+        self.model.train()
+        for epoch in range(epochs):
+            optimizer.zero_grad()
+
+            print("Node features shape before forward pass:")
+            for nt, feat in self.data.x_dict.items():
+                print(f"  {nt}: {feat.shape if feat is not None else 'MISSING'}")
+
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            loss = self.compute_reconstruction_loss(out)
+
+            loss.backward()
+            optimizer.step()
+
+            if (epoch + 1) % 10 == 0:
+                print(f"Epoch {epoch + 1}/{epochs}, Loss: {loss.item():.4f}")
+
+        print("Training completed!")
+
+    def compute_reconstruction_loss(self, embeddings):
+        total_loss = 0.0
+
+        if len(self.edges_bc) > 0:
+            book_embs = embeddings['book']
+            course_embs = embeddings['course']
+
+            pos_book_idx = [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            pos_course_idx = [self.course_id_map[c] for c in self.edges_bc['courseID']]
+
+            pos_scores = torch.sum(book_embs[pos_book_idx] * course_embs[pos_course_idx], dim=1)
+
+            neg_book_idx = torch.randint(0, len(self.books), (len(pos_book_idx),))
+            neg_course_idx = torch.randint(0, len(self.courses), (len(pos_course_idx),))
+
+            neg_scores = torch.sum(book_embs[neg_book_idx] * course_embs[neg_course_idx], dim=1)
+
+            pos_loss = F.binary_cross_entropy_with_logits(pos_scores, torch.ones_like(pos_scores))
+            neg_loss = F.binary_cross_entropy_with_logits(neg_scores, torch.zeros_like(neg_scores))
+
+            total_loss += (pos_loss + neg_loss)
+
+        return total_loss
+
+    def recommend_courses_for_book(self, book_title_query, top_k=5):
+        self.model.eval()
+
+        mask = self.books['title'].str.contains(book_title_query, case=False, na=False, regex=False)
+        matching_books = self.books[mask]
+
+        if len(matching_books) == 0:
+            print(f"No books found matching '{book_title_query}'")
+            return
+
+        book_idx = matching_books.index[0]
+        book_title = matching_books.iloc[0]['title']
+
+
+        with torch.no_grad():
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            book_emb = out['book'][book_idx]
+            course_embs = out['course']
+
+            similarities = torch.matmul(book_emb, course_embs.T)
+            top_indices = torch.topk(similarities, min(top_k, len(self.courses))).indices
+
+        print(f"\n📚 Book: {book_title}")
+        print(f"📋 Top {top_k} recommended courses:")
+        print("-" * 60)
+
+        for i, idx in enumerate(top_indices):
+            course = self.courses.iloc[idx.item()]
+            score = similarities[idx].item()
+            print(f"{i + 1}. {course['course_title']}")
+            print(f"   Organization: {course['course_organization']}")
+            print(f"   Rating: {course.get('course_rating', 'N/A')}")
+            print(f"   Similarity Score: {score:.3f}")
+            print()
+
+    def recommend_books_for_course(self, course_title_query, top_k=5):
+        self.model.eval()
+
+        mask = self.courses['course_title'].str.contains(course_title_query, case=False, na=False, regex=False)
+        matching_courses = self.courses[mask]
+
+        if len(matching_courses) == 0:
+            print(f"No courses found matching '{course_title_query}'")
+            return
+
+        course_idx = matching_courses.index[0]
+        course_title = matching_courses.iloc[0]['course_title']
+
+
+        with torch.no_grad():
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            course_emb = out['course'][course_idx]
+            book_embs = out['book']
+
+            similarities = torch.matmul(course_emb, book_embs.T)
+            top_indices = torch.topk(similarities, min(top_k, len(self.books))).indices
+
+        print(f"\n🎓 Course: {course_title}")
+        print(f"📚 Top {top_k} recommended books:")
+        print("-" * 60)
+
+        for i, idx in enumerate(top_indices):
+            book = self.books.iloc[idx.item()]
+            score = similarities[idx].item()
+            print(f"{i + 1}. {book['title']}")
+            print(f"   Author: {book['authors']}")
+            print(f"   Rating: {book.get('average_rating', 'N/A')}")
+            print(f"   Similarity Score: {score:.3f}")
+            print()
+
+
+class HeteroRecommender(torch.nn.Module):
+    def __init__(self, hidden_channels, out_channels, node_types, edge_types):
+        super().__init__()
+
+        conv_dict_1 = {}
+        conv_dict_2 = {}
+
+        for edge_type in edge_types:
+            conv_dict_1[edge_type] = SAGEConv((-1, -1), hidden_channels)
+            conv_dict_2[edge_type] = SAGEConv((-1, -1), out_channels)
+
+        self.conv1 = HeteroConv(conv_dict_1, aggr='sum')
+        self.conv2 = HeteroConv(conv_dict_2, aggr='sum')
+
+        self.lins = torch.nn.ModuleDict()
+        for node_type in node_types:
+            self.lins[node_type] = Linear(-1, out_channels)
+
+    def forward(self, x_dict, edge_index_dict):
+        x_dict = self.conv1(x_dict, edge_index_dict)
+        x_dict = {k: F.relu(x) for k, x in x_dict.items()}
+        x_dict = {k: F.dropout(x, p=0.2, training=self.training) for k, x in x_dict.items()}
+
+        x_dict = self.conv2(x_dict, edge_index_dict)
+
+        for node_type, x in x_dict.items():
+            x_dict[node_type] = self.lins[node_type](x)
+
+        return x_dict
+
+    def hit_ratio_at_k(ranked_list, ground_truth, k=10):
+        """
+        Compute Hit Ratio @ K
+
+        ranked_list: list of recommended item IDs ordered by relevance
+        ground_truth: actual relevant item ID
+        """
+        return int(ground_truth in ranked_list[:k])
+
+    def dcg_at_k(relevance_scores, k=10):
+        """
+        Discounted Cumulative Gain at K
+
+        relevance_scores: list of relevance scores in ranked order
+        """
+        relevance_scores = np.array(relevance_scores)[:k]
+        if relevance_scores.size == 0:
+            return 0.0
+        discounts = np.log2(np.arange(2, relevance_scores.size + 2))
+        return np.sum((2**relevance_scores - 1) / discounts)
+
+    def ndcg_at_k(ranked_relevance, ideal_relevance, k=10):
+        """
+        Normalized Discounted Cumulative Gain at K
+
+        ranked_relevance: relevance scores of recommended list
+        ideal_relevance: relevance scores of ideal ranking (sorted descending)
+        """
+        dcg_max = dcg_at_k(ideal_relevance, k)
+        if dcg_max == 0:
+            return 0.0
+        return dcg_at_k(ranked_relevance, k) / dcg_max
+
+    def rmse(predictions, targets):
+        """
+        Root Mean Squared Error
+
+        predictions: list or np.array of predicted ratings
+        targets: list or np.array of actual ratings
+        """
+        predictions = np.array(predictions)
+        targets = np.array(targets)
+        return np.sqrt(np.mean((predictions - targets) ** 2))
+
+    def mae(predictions, targets):
+        """
+        Mean Absolute Error (used here as MME)
+
+        predictions: list or np.array of predicted ratings
+        targets: list or np.array of actual ratings
+        """
+        predictions = np.array(predictions)
+        targets = np.array(targets)
+        return np.mean(np.abs(predictions - targets))
+
+    def evaluate_recommendations(model, data, ground_truth, k=10):
+        """
+        Example evaluation function.
+
+        Args:
+            model : trained GNN model
+            data : hetero data used for predictions
+            ground_truth : dict {user: [true item IDs]} for evaluation
+            k : cutoff for top-K metrics
+
+        Prints average HR@k, NDCG@k, RMSE, MAE.
+        """
+        model.eval()
+        hr_scores = []
+        ndcg_scores = []
+        pred_ratings = []
+        true_ratings = []
+
+        # Example user list from data - adjust as needed
+        user_indices = list(range(data['user'].num_nodes))
+
+        with torch.no_grad():
+            embeddings = model(data.x_dict, data.edge_index_dict)
+            book_embs = embeddings['book']
+            course_embs = embeddings['course']
+
+            for user in user_indices:
+                # Get recommended items (example for book->course)
+                # Replace with your desired evaluation logic & ground truth access
+                # Example: predict similarity scores to all courses
+                user_embeddings = embeddings['user'][user]
+                scores = (book_embs @ user_embeddings).cpu().numpy()  # example: similarity with books
+
+                # Sort top-k, get recommended item indices
+                top_k_items = np.argsort(scores)[::-1][:k]
+
+                # Get ground truth items for this user
+                true_items = ground_truth.get(user, [])
+
+                # For each true item, compute HR and NDCG
+                for ti in true_items:
+                    hr = hit_ratio_at_k(top_k_items, ti, k)
+                    hr_scores.append(hr)
+
+                    relevance = [1 if item == ti else 0 for item in top_k_items]
+                    ideal_rel = sorted(relevance, reverse=True)
+                    ndcg = ndcg_at_k(relevance, ideal_rel, k)
+                    ndcg_scores.append(ndcg)
+
+                # For RMSE/MAE assume you have prediction and true ratings for user - fill these lists accordingly
+
+                # pred_ratings.append(...)
+                # true_ratings.append(...)
+
+        print(f"Average HR@{k}: {np.mean(hr_scores):.4f}")
+        print(f"Average NDCG@{k}: {np.mean(ndcg_scores):.4f}")
+
+        # If you have predictions and true ratings
+        if pred_ratings and true_ratings:
+            print(f"RMSE: {rmse(pred_ratings, true_ratings):.4f}")
+            print(f"MAE: {mae(pred_ratings, true_ratings):.4f}")
+
+    def prepare_ground_truth(self):
+        gt = {}
+        for user, group in self.edges_ub.groupby('userID'):
+            gt[user] = set(group['bookID'].tolist())
+        for user, group in self.edges_uc.groupby('userID'):
+            if user in gt:
+                gt[user].update(group['courseID'].tolist())
+            else:
+                gt[user] = set(group['courseID'].tolist())
+        return gt
+
+
+def main():
+    print("Cross-Domain GNN Recommendation System")
+    print("=" * 50)
+
+    recommender = CrossDomainGNNRecommender(similarity_threshold=0.2)
+
+    recommender.load_and_preprocess_data()
+
+    recommender.create_cross_domain_edges()
+
+    recommender.simulate_user_interactions(num_users=500)
+
+    ground_truth = recommender.prepare_ground_truth()
+
+    recommender.build_hetero_graph()
+
+    recommender.train_model(epochs=30)
+
+    print("\n" + "=" * 50)
+    print("EXAMPLE RECOMMENDATIONS")
+    print("=" * 50)
+
+    recommender.recommend_courses_for_book("Harry Potter", top_k=5)
+
+    recommender.recommend_books_for_course("Data Science", top_k=5)
+
+    recommender.train_model(epochs=30)
+
+    evaluate_recommendations(recommender.model, recommender.data, ground_truth)
+
+    return recommender
+
+
+if __name__ == "__main__":
+    recommender = main()
+
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import HeteroData
+from torch_geometric.nn import HeteroConv, SAGEConv, Linear
+import pandas as pd
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+import warnings
+warnings.filterwarnings('ignore')
+
+
+class CrossDomainGNNRecommender:
+    def __init__(self, embedding_model='all-MiniLM-L6-v2', similarity_threshold=0.3):
+        self.embedding_model = embedding_model
+        self.similarity_threshold = similarity_threshold
+        self.model_sbert = SentenceTransformer(embedding_model)
+        self.model = None
+        self.data = None
+        self.book_id_map = {}
+        self.course_id_map = {}
+        self.user_id_map = {}
+
+    def clean_title(self, text):
+        if pd.isna(text) or not isinstance(text, str):
+            return ""
+        return " ".join(str(text).split()).strip()
+
+    def load_and_preprocess_data(self, books_path="books.csv", courses_path="coursea_data.csv"):
+        print("Loading data...")
+        print("Loading books dataset...")
+        self.books = pd.read_csv(books_path, on_bad_lines='skip', engine='python')
+
+        print("Loading courses dataset...")
+        self.courses = pd.read_csv(courses_path, on_bad_lines='skip', engine='python')
+
+        self.books['title'] = self.books['title'].fillna("")
+        self.books['authors'] = self.books['authors'].fillna("")
+        self.books['topics'] = (self.books['title'].apply(self.clean_title) + " " +
+                               self.books['authors'].apply(self.clean_title))
+
+        self.courses['course_title'] = self.courses['course_title'].fillna("")
+        self.courses['course_organization'] = self.courses['course_organization'].fillna("")
+        self.courses['topics'] = (self.courses['course_title'].apply(self.clean_title) + " " +
+                                 self.courses['course_organization'].apply(self.clean_title))
+
+        self.books['bookID'] = range(len(self.books))
+        self.courses['courseID'] = range(len(self.courses))
+
+        self.book_id_map = {bid: i for i, bid in enumerate(self.books['bookID'])}
+        self.course_id_map = {cid: i for i, cid in enumerate(self.courses['courseID'])}
+
+        print(f"Loaded {len(self.books)} books and {len(self.courses)} courses")
+
+    def create_cross_domain_edges(self):
+        print("Creating cross-domain edges...")
+
+        vectorizer = TfidfVectorizer(max_features=1000, stop_words='english', lowercase=True)
+        all_topics = list(self.books['topics']) + list(self.courses['topics'])
+        vectorizer.fit(all_topics)
+
+        book_vectors = vectorizer.transform(self.books['topics'])
+        course_vectors = vectorizer.transform(self.courses['topics'])
+
+        similarity_matrix = cosine_similarity(book_vectors, course_vectors)
+
+        book_course_edges = []
+        for i in range(len(self.books)):
+            for j in range(len(self.courses)):
+                if similarity_matrix[i, j] > self.similarity_threshold:
+                    book_course_edges.append({
+                        'bookID': i,
+                        'courseID': j,
+                        'similarity': similarity_matrix[i, j]
+                    })
+
+        self.edges_bc = pd.DataFrame(book_course_edges)
+        print(f"Created {len(self.edges_bc)} cross-domain edges")
+
+    def simulate_user_interactions(self, num_users=1000):
+        print("Simulating user interactions...")
+
+        np.random.seed(42)
+
+        user_book_edges = []
+        user_course_edges = []
+
+        for user_id in range(num_users):
+            num_book_interactions = np.random.randint(3, 16)
+            book_ids = np.random.choice(self.books['bookID'], num_book_interactions, replace=False)
+
+            for book_id in book_ids:
+                user_book_edges.append({'userID': user_id, 'bookID': book_id})
+
+            num_course_interactions = np.random.randint(1, 9)
+            course_ids = np.random.choice(self.courses['courseID'], num_course_interactions, replace=False)
+
+            for course_id in course_ids:
+                user_course_edges.append({'userID': user_id, 'courseID': course_id})
+
+        self.edges_ub = pd.DataFrame(user_book_edges)
+        self.edges_uc = pd.DataFrame(user_course_edges)
+
+        all_users = set(self.edges_ub['userID']).union(set(self.edges_uc['userID']))
+        self.user_id_map = {uid: i for i, uid in enumerate(sorted(all_users))}
+
+        print(f"Created {len(self.edges_ub)} user-book and {len(self.edges_uc)} user-course interactions")
+
+    def create_embeddings(self):
+        print("Creating embeddings...")
+
+        book_topics = self.books['topics'].tolist()
+        course_topics = self.courses['topics'].tolist()
+
+        book_emb = torch.tensor(
+            self.model_sbert.encode(book_topics, show_progress_bar=True, batch_size=32),
+            dtype=torch.float32
+        )
+        course_emb = torch.tensor(
+            self.model_sbert.encode(course_topics, show_progress_bar=True, batch_size=32),
+            dtype=torch.float32
+        )
+
+        num_users = len(self.user_id_map)
+        user_emb = torch.randn(num_users, 64, dtype=torch.float32) * 0.1
+
+        return book_emb, course_emb, user_emb
+
+    def build_hetero_graph(self):
+        print("Building heterogeneous graph...")
+
+        book_emb, course_emb, user_emb = self.create_embeddings()
+
+        self.data = HeteroData()
+
+        self.data['book'].x = book_emb
+        self.data['course'].x = course_emb
+        self.data['user'].x = user_emb
+
+        if len(self.edges_ub) > 0:
+            self.data['user', 'reads', 'book'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_ub['userID']],
+                [self.book_id_map[b] for b in self.edges_ub['bookID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_uc) > 0:
+            self.data['user', 'takes', 'course'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_uc['userID']],
+                [self.course_id_map[c] for c in self.edges_uc['courseID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_bc) > 0:
+            self.data['book', 'related', 'course'].edge_index = torch.tensor([
+                [self.book_id_map[b] for b in self.edges_bc['bookID']],
+                [self.course_id_map[c] for c in self.edges_bc['courseID']]
+            ], dtype=torch.long)
+
+            self.data['course', 'related', 'book'].edge_index = torch.tensor([
+                [self.course_id_map[c] for c in self.edges_bc['courseID']],
+                [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            ], dtype=torch.long)
+
+        if len(self.edges_ub) > 0:
+            self.data['book', 'rev_reads', 'user'].edge_index = self.data['user', 'reads', 'book'].edge_index.flip(0)
+
+        if len(self.edges_uc) > 0:
+            self.data['course', 'rev_takes', 'user'].edge_index = self.data['user', 'takes', 'course'].edge_index.flip(0)
+
+        if len(self.user_id_map) > 0:
+            num_users = len(self.user_id_map)
+            self.data['user', 'self_loop', 'user'].edge_index = torch.stack([torch.arange(num_users), torch.arange(num_users)])
+
+        print(f"Graph created with {len(self.data.node_types)} node types and {len(self.data.edge_types)} edge types")
+
+    def train_model(self, hidden_channels=128, out_channels=64, epochs=50, lr=0.001):
+        print("Training model...")
+
+        self.model = HeteroRecommender(
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            node_types=self.data.node_types,
+            edge_types=self.data.edge_types
+        )
+
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-5)
+
+        self.model.train()
+        for epoch in range(epochs):
+            optimizer.zero_grad()
+
+            print("Node features shape before forward pass:")
+            for nt, feat in self.data.x_dict.items():
+                print(f"  {nt}: {feat.shape if feat is not None else 'MISSING'}")
+
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            loss = self.compute_reconstruction_loss(out)
+
+            loss.backward()
+            optimizer.step()
+
+            if (epoch + 1) % 10 == 0:
+                print(f"Epoch {epoch + 1}/{epochs}, Loss: {loss.item():.4f}")
+
+        print("Training completed!")
+
+    def compute_reconstruction_loss(self, embeddings):
+        total_loss = 0.0
+
+        if len(self.edges_bc) > 0:
+            book_embs = embeddings['book']
+            course_embs = embeddings['course']
+
+            pos_book_idx = [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            pos_course_idx = [self.course_id_map[c] for c in self.edges_bc['courseID']]
+
+            pos_scores = torch.sum(book_embs[pos_book_idx] * course_embs[pos_course_idx], dim=1)
+
+            neg_book_idx = torch.randint(0, len(self.books), (len(pos_book_idx),))
+            neg_course_idx = torch.randint(0, len(self.courses), (len(pos_course_idx),))
+
+            neg_scores = torch.sum(book_embs[neg_book_idx] * course_embs[neg_course_idx], dim=1)
+
+            pos_loss = F.binary_cross_entropy_with_logits(pos_scores, torch.ones_like(pos_scores))
+            neg_loss = F.binary_cross_entropy_with_logits(neg_scores, torch.zeros_like(neg_scores))
+
+            total_loss += (pos_loss + neg_loss)
+
+        return total_loss
+
+    def recommend_courses_for_book(self, book_title_query, top_k=5):
+        self.model.eval()
+
+        mask = self.books['title'].str.contains(book_title_query, case=False, na=False, regex=False)
+        matching_books = self.books[mask]
+
+        if len(matching_books) == 0:
+            print(f"No books found matching '{book_title_query}'")
+            return
+
+        book_idx = matching_books.index[0]
+        book_title = matching_books.iloc[0]['title']
+
+        with torch.no_grad():
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            book_emb = out['book'][book_idx]
+            course_embs = out['course']
+
+            similarities = torch.matmul(book_emb, course_embs.T)
+            top_indices = torch.topk(similarities, min(top_k, len(self.courses))).indices
+
+        print(f"\n📚 Book: {book_title}")
+        print(f"📋 Top {top_k} recommended courses:")
+        print("-" * 60)
+
+        for i, idx in enumerate(top_indices):
+            course = self.courses.iloc[idx.item()]
+            score = similarities[idx].item()
+            print(f"{i + 1}. {course['course_title']}")
+            print(f"   Organization: {course['course_organization']}")
+            print(f"   Rating: {course.get('course_rating', 'N/A')}")
+            print(f"   Similarity Score: {score:.3f}")
+            print()
+
+    def recommend_books_for_course(self, course_title_query, top_k=5):
+        self.model.eval()
+
+        mask = self.courses['course_title'].str.contains(course_title_query, case=False, na=False, regex=False)
+        matching_courses = self.courses[mask]
+
+        if len(matching_courses) == 0:
+            print(f"No courses found matching '{course_title_query}'")
+            return
+
+        course_idx = matching_courses.index[0]
+        course_title = matching_courses.iloc[0]['course_title']
+
+        with torch.no_grad():
+            out = self.model(self.data.x_dict, self.data.edge_index_dict)
+
+            course_emb = out['course'][course_idx]
+            book_embs = out['book']
+
+            similarities = torch.matmul(course_emb, book_embs.T)
+            top_indices = torch.topk(similarities, min(top_k, len(self.books))).indices
+
+        print(f"\n🎓 Course: {course_title}")
+        print(f"📚 Top {top_k} recommended books:")
+        print("-" * 60)
+
+        for i, idx in enumerate(top_indices):
+            book = self.books.iloc[idx.item()]
+            score = similarities[idx].item()
+            print(f"{i + 1}. {book['title']}")
+            print(f"   Author: {book['authors']}")
+            print(f"   Rating: {book.get('average_rating', 'N/A')}")
+            print(f"   Similarity Score: {score:.3f}")
+            print()
+
+    def prepare_ground_truth(self):
+        gt = {}
+        for user, group in self.edges_ub.groupby('userID'):
+            gt[user] = set(group['bookID'].tolist())
+        for user, group in self.edges_uc.groupby('userID'):
+            if user in gt:
+                gt[user].update(group['courseID'].tolist())
+            else:
+                gt[user] = set(group['courseID'].tolist())
+        return gt
+
+
+class HeteroRecommender(torch.nn.Module):
+    def __init__(self, hidden_channels, out_channels, node_types, edge_types):
+        super().__init__()
+
+        conv_dict_1 = {}
+        conv_dict_2 = {}
+
+        for edge_type in edge_types:
+            conv_dict_1[edge_type] = SAGEConv((-1, -1), hidden_channels)
+            conv_dict_2[edge_type] = SAGEConv((-1, -1), out_channels)
+
+        self.conv1 = HeteroConv(conv_dict_1, aggr='sum')
+        self.conv2 = HeteroConv(conv_dict_2, aggr='sum')
+
+        self.lins = torch.nn.ModuleDict()
+        for node_type in node_types:
+            self.lins[node_type] = Linear(-1, out_channels)
+
+    def forward(self, x_dict, edge_index_dict):
+        x_dict = self.conv1(x_dict, edge_index_dict)
+        x_dict = {k: F.relu(x) for k, x in x_dict.items()}
+        x_dict = {k: F.dropout(x, p=0.2, training=self.training) for k, x in x_dict.items()}
+
+        x_dict = self.conv2(x_dict, edge_index_dict)
+
+        for node_type, x in x_dict.items():
+            x_dict[node_type] = self.lins[node_type](x)
+
+        return x_dict
+
+
+def hit_ratio_at_k(ranked_list, ground_truth, k=10):
+    return int(ground_truth in ranked_list[:k])
+
+
+def dcg_at_k(relevance_scores, k=10):
+    relevance_scores = np.array(relevance_scores)[:k]
+    if relevance_scores.size == 0:
+        return 0.0
+    discounts = np.log2(np.arange(2, relevance_scores.size + 2))
+    return np.sum((2**relevance_scores - 1) / discounts)
+
+
+def ndcg_at_k(ranked_relevance, ideal_relevance, k=10):
+    dcg_max = dcg_at_k(ideal_relevance, k)
+    if dcg_max == 0:
+        return 0.0
+    return dcg_at_k(ranked_relevance, k) / dcg_max
+
+
+def rmse(predictions, targets):
+    predictions = np.array(predictions)
+    targets = np.array(targets)
+    return np.sqrt(np.mean((predictions - targets) ** 2))
+
+
+def mae(predictions, targets):
+    predictions = np.array(predictions)
+    targets = np.array(targets)
+    return np.mean(np.abs(predictions - targets))
+
+
+def evaluate_recommendations(model, data, ground_truth, k=10):
+    model.eval()
+    hr_scores = []
+    ndcg_scores = []
+    pred_ratings = []
+    true_ratings = []
+
+    user_indices = list(range(data['user'].num_nodes))
+
+    with torch.no_grad():
+        embeddings = model(data.x_dict, data.edge_index_dict)
+        book_embs = embeddings['book']
+        course_embs = embeddings['course']
+
+        for user in user_indices:
+            # Example evaluation logic - adjust as per your ground truth and task
+            user_embeddings = embeddings['user'][user]
+            scores = (book_embs @ user_embeddings).cpu().numpy()
+
+            top_k_items = np.argsort(scores)[::-1][:k]
+
+            true_items = ground_truth.get(user, [])
+
+            for ti in true_items:
+                hr = hit_ratio_at_k(top_k_items, ti, k)
+                hr_scores.append(hr)
+                relevance = [1 if item == ti else 0 for item in top_k_items]
+                ideal_rel = sorted(relevance, reverse=True)
+                ndcg = ndcg_at_k(relevance, ideal_rel, k)
+                ndcg_scores.append(ndcg)
+
+            # Add your RMSE/MAE calculations here with real predicted and true ratings
+
+    print(f"Average HR@{k}: {np.mean(hr_scores):.4f}")
+    print(f"Average NDCG@{k}: {np.mean(ndcg_scores):.4f}")
+
+    if pred_ratings and true_ratings:
+        print(f"RMSE: {rmse(pred_ratings, true_ratings):.4f}")
+        print(f"MAE: {mae(pred_ratings, true_ratings):.4f}")
+
+
+def main():
+    print("Cross-Domain GNN Recommendation System")
+    print("=" * 50)
+
+    recommender = CrossDomainGNNRecommender(similarity_threshold=0.2)
+
+    recommender.load_and_preprocess_data()
+
+    recommender.create_cross_domain_edges()
+
+    recommender.simulate_user_interactions(num_users=500)
+
+    ground_truth = recommender.prepare_ground_truth()
+
+    recommender.build_hetero_graph()
+
+    recommender.train_model(epochs=30)
+
+    print("\n" + "=" * 50)
+    print("EXAMPLE RECOMMENDATIONS")
+    print("=" * 50)
+
+    recommender.recommend_courses_for_book("Harry Potter", top_k=5)
+
+    recommender.recommend_books_for_course("Data Science", top_k=5)
+
+    evaluate_recommendations(recommender.model, recommender.data, ground_truth)
+
+    return recommender
+
+
+if __name__ == "__main__":
+    recommender = main()
+
+
+
+
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import HeteroData
+from torch_geometric.nn import HeteroConv, SAGEConv, Linear
+import pandas as pd
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.preprocessing import StandardScaler
+import warnings
+warnings.filterwarnings('ignore')
+
+
+class ImprovedCrossDomainRecommender:
+    def __init__(self, embedding_model='all-MiniLM-L6-v2', similarity_threshold=0.4):
+        self.embedding_model = embedding_model
+        self.similarity_threshold = similarity_threshold
+        self.model_sbert = SentenceTransformer(embedding_model)
+        self.model = None
+        self.data = None
+        self.scaler = StandardScaler()
+        
+    def clean_title(self, text):
+        import re
+        if pd.isna(text) or not isinstance(text, str):
+            return ""
+        text = re.sub(r'[^\w\s]', ' ', str(text))
+        return " ".join(text.split()).strip().lower()
+    
+    def extract_features(self, books, courses):
+        print("Extracting enhanced features...")
+        books['enhanced_features'] = (
+            books['title'].apply(self.clean_title) + " " +
+            books['authors'].fillna("").apply(self.clean_title)
+        )
+        courses['enhanced_features'] = (
+            courses['course_title'].apply(self.clean_title) + " " +
+            courses['course_organization'].fillna("").apply(self.clean_title)
+        )
+        book_categories = self.extract_book_categories(books)
+        course_categories = self.extract_course_categories(courses)
+        books['categories'] = book_categories
+        courses['categories'] = course_categories
+        books['final_features'] = books['enhanced_features'] + " " + books['categories']
+        courses['final_features'] = courses['enhanced_features'] + " " + courses['categories']
+        return books, courses
+    
+    def extract_book_categories(self, books):
+        categories = []
+        for _, book in books.iterrows():
+            title = str(book['title']).lower()
+            category_terms = []
+            if any(term in title for term in ['harry potter', 'lord of rings', 'game of thrones']):
+                category_terms.append('fantasy fiction')
+            elif any(term in title for term in ['murder', 'detective', 'crime', 'mystery']):
+                category_terms.append('mystery crime')
+            elif any(term in title for term in ['love', 'romance', 'heart']):
+                category_terms.append('romance')
+            elif any(term in title for term in ['science fiction', 'sci-fi', 'space', 'future']):
+                category_terms.append('science fiction')
+
+            elif any(term in title for term in ['business', 'management', 'leadership', 'strategy']):
+                category_terms.append('business management')
+            elif any(term in title for term in ['psychology', 'mind', 'behavior', 'cognitive']):
+                category_terms.append('psychology')
+            elif any(term in title for term in ['history', 'war', 'ancient', 'historical']):
+                category_terms.append('history')
+            elif any(term in title for term in ['science', 'physics', 'chemistry', 'biology']):
+                category_terms.append('science')
+            elif any(term in title for term in ['computer', 'programming', 'algorithm', 'data']):
+                category_terms.append('computer science programming')
+            elif any(term in title for term in ['math', 'statistics', 'calculus', 'algebra']):
+                category_terms.append('mathematics')
+
+            categories.append(' '.join(category_terms) if category_terms else 'general')
+        return categories
+
+    def extract_course_categories(self, courses):
+        categories = []
+        for _, course in courses.iterrows():
+            title = str(course['course_title']).lower()
+            category_terms = []
+            if any(term in title for term in ['data science', 'machine learning', 'ai', 'artificial intelligence']):
+                category_terms.append('data science machine learning')
+            elif any(term in title for term in ['programming', 'python', 'java', 'software', 'computer']):
+                category_terms.append('computer science programming')
+            elif any(term in title for term in ['web', 'html', 'css', 'javascript', 'frontend', 'backend']):
+                category_terms.append('web development')
+
+            elif any(term in title for term in ['business', 'management', 'marketing', 'finance', 'strategy']):
+                category_terms.append('business management')
+            elif any(term in title for term in ['entrepreneur', 'startup', 'innovation']):
+                category_terms.append('entrepreneurship')
+
+            elif any(term in title for term in ['medicine', 'health', 'biology', 'anatomy', 'medical']):
+                category_terms.append('health medicine')
+            elif any(term in title for term in ['psychology', 'behavior', 'cognitive', 'mental']):
+                category_terms.append('psychology')
+            elif any(term in title for term in ['physics', 'chemistry', 'science', 'research']):
+                category_terms.append('science')
+
+            elif any(term in title for term in ['history', 'literature', 'philosophy', 'art', 'culture']):
+                category_terms.append('humanities arts')
+            elif any(term in title for term in ['language', 'english', 'writing', 'communication']):
+                category_terms.append('language communication')
+
+            categories.append(' '.join(category_terms) if category_terms else 'general')
+        return categories
+    
+    def create_improved_embeddings(self, books, courses):
+        print("Creating improved embeddings...")
+        book_texts = books['final_features'].tolist()
+        course_texts = courses['final_features'].tolist()
+        book_emb = self.model_sbert.encode(book_texts, show_progress_bar=True, batch_size=32)
+        course_emb = self.model_sbert.encode(course_texts, show_progress_bar=True, batch_size=32)
+        book_emb = book_emb / np.linalg.norm(book_emb, axis=1, keepdims=True)
+        course_emb = course_emb / np.linalg.norm(course_emb, axis=1, keepdims=True)
+        return torch.tensor(book_emb, dtype=torch.float32), torch.tensor(course_emb, dtype=torch.float32)
+    
+    def create_better_cross_domain_edges(self, books, courses):
+        print("Creating improved cross-domain edges...")
+
+        book_emb, course_emb = self.create_improved_embeddings(books, courses)
+        similarity_matrix = torch.matmul(book_emb, course_emb.T).numpy()
+
+        edges = []
+        for i in range(len(books)):
+            for j in range(len(courses)):
+                sim_score = similarity_matrix[i,j]
+                book_cat = books.iloc[i]['categories']
+                course_cat = courses.iloc[j]['categories']
+
+                category_bonus = 0
+                if book_cat != 'general' and course_cat != 'general':
+                    book_words = set(book_cat.split())
+                    course_words = set(course_cat.split())
+                    if book_words.intersection(course_words):
+                        category_bonus = 0.2
+
+                final_score = sim_score + category_bonus
+                if final_score > self.similarity_threshold:
+                    edges.append({'bookID': i,'courseID': j,'similarity': final_score})
+
+        return pd.DataFrame(edges), book_emb, course_emb
+    
+    def load_and_process_data(self, books_path="books.csv", courses_path="coursea_data.csv"):
+        print("Loading and processing data...")
+        books = pd.read_csv(books_path, on_bad_lines='skip', engine='python')
+        courses = pd.read_csv(courses_path, on_bad_lines='skip', engine='python')
+        books['title'] = books['title'].fillna("")
+        books['authors'] = books['authors'].fillna("")
+        courses['course_title'] = courses['course_title'].fillna("")
+        courses['course_organization'] = courses['course_organization'].fillna("")
+        books, courses = self.extract_features(books, courses)
+        books['bookID'] = range(len(books))
+        courses['courseID'] = range(len(courses))
+        edges_bc, book_emb, course_emb = self.create_better_cross_domain_edges(books, courses)
+        self.books = books
+        self.courses = courses
+        self.edges_bc = edges_bc
+        self.book_emb = book_emb
+        self.course_emb = course_emb
+        self.book_id_map = {bid: i for i,bid in enumerate(books['bookID'])}
+        self.course_id_map = {cid: i for i,cid in enumerate(courses['courseID'])}
+        print(f"Processed {len(books)} books and {len(courses)} courses")
+        print(f"Created {len(edges_bc)} high-quality cross-domain edges")
+        return books, courses, edges_bc
+    def build_hetero_graph(self):
+        print("Building heterogeneous graph...")
+
+        book_emb, course_emb, user_emb = self.create_embeddings()
+
+        self.data = HeteroData()
+
+        # Assign features for node types
+        self.data['book'].x = book_emb
+        self.data['course'].x = course_emb
+        self.data['user'].x = user_emb
+
+        # User-book edges and reverse
+        if len(self.edges_ub) > 0:
+            self.data['user', 'reads', 'book'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_ub['userID']],
+                [self.book_id_map[b] for b in self.edges_ub['bookID']]
+            ], dtype=torch.long)
+            self.data['book', 'rev_reads', 'user'].edge_index = self.data['user', 'reads', 'book'].edge_index.flip(0)
+
+        # User-course edges and reverse
+        if len(self.edges_uc) > 0:
+            self.data['user', 'takes', 'course'].edge_index = torch.tensor([
+                [self.user_id_map[u] for u in self.edges_uc['userID']],
+                [self.course_id_map[c] for c in self.edges_uc['courseID']]
+            ], dtype=torch.long)
+            self.data['course', 'rev_takes', 'user'].edge_index = self.data['user', 'takes', 'course'].edge_index.flip(0)
+
+        # Book-course edges and reverse
+        if len(self.edges_bc) > 0:
+            self.data['book', 'related', 'course'].edge_index = torch.tensor([
+                [self.book_id_map[b] for b in self.edges_bc['bookID']],
+                [self.course_id_map[c] for c in self.edges_bc['courseID']]
+            ], dtype=torch.long)
+            self.data['course', 'related', 'book'].edge_index = torch.tensor([
+                [self.course_id_map[c] for c in self.edges_bc['courseID']],
+                [self.book_id_map[b] for b in self.edges_bc['bookID']]
+            ], dtype=torch.long)
+
+        # Add self loops for all node types to prevent message passing errors
+        for node_type in self.data.node_types:
+            num_nodes = self.data[node_type].num_nodes
+            self.data[node_type, 'self_loop', node_type].edge_index = torch.stack([
+                torch.arange(num_nodes),
+                torch.arange(num_nodes)
+            ])
+
+        # Debug print to verify feature presence
+        print("Node features presence:")
+        for node_type in self.data.node_types:
+            feat = self.data[node_type].x
+            if feat is None:
+                print(f"ERROR: Node type '{node_type}' features are missing!")
+            else:
+                print(f"Node type '{node_type}' features shape: {feat.shape}")
+
+        print(f"Graph created with {len(self.data.node_types)} node types and {len(self.data.edge_types)} edge types")
+
+class ImprovedHeteroRecommender(torch.nn.Module):
+    def __init__(self, hidden_channels, out_channels, node_types, edge_types, input_dim):
+        super().__init__()
+        self.input_lins = torch.nn.ModuleDict()
+        for node_type in node_types:
+            if node_type in ['book','course']:
+                self.input_lins[node_type] = Linear(input_dim, hidden_channels)
+            else:
+                self.input_lins[node_type] = Linear(64, hidden_channels)
+        conv_dict_1 = {}
+        conv_dict_2 = {}
+        for edge_type in edge_types:
+            conv_dict_1[edge_type] = SAGEConv(hidden_channels, hidden_channels)
+            conv_dict_2[edge_type] = SAGEConv(hidden_channels, out_channels)
+        self.conv1 = HeteroConv(conv_dict_1, aggr='mean')
+        self.conv2 = HeteroConv(conv_dict_2, aggr='mean')
+        self.bns = torch.nn.ModuleDict()
+        for node_type in node_types:
+            self.bns[node_type] = torch.nn.BatchNorm1d(hidden_channels)
+        self.final_lins = torch.nn.ModuleDict()
+        for node_type in node_types:
+            self.final_lins[node_type] = Linear(out_channels, out_channels)
+
+    def forward(self, x_dict, edge_index_dict):
+        x_dict = {nt: self.input_lins[nt](x) for nt, x in x_dict.items()}
+        x_dict = self.conv1(x_dict, edge_index_dict)
+        x_dict = {nt: self.bns[nt](x) for nt, x in x_dict.items()}
+        x_dict = {nt: F.relu(x) for nt, x in x_dict.items()}
+        x_dict = {nt: F.dropout(x, p=0.3, training=self.training) for nt, x in x_dict.items()}
+        x_dict = self.conv2(x_dict, edge_index_dict)
+        for nt, x in x_dict.items():
+            x = self.final_lins[nt](x)
+            x_dict[nt] = F.normalize(x, p=2, dim=1)
+        return x_dict
+
+
+def evaluate_recommendations(recommender, test_pairs=None, k=10):
+    if test_pairs is None:
+        test_pairs = list(zip(recommender.edges_bc['bookID'], recommender.edges_bc['courseID']))[:100]
+    hit_rates = []
+    ndcgs = []
+    recommender.model.eval()
+    with torch.no_grad():
+        out = recommender.model(recommender.data.x_dict, recommender.data.edge_index_dict)
+        book_embs = out['book']
+        course_embs = out['course']
+        for book_idx, true_course_idx in test_pairs:
+            similarities = torch.matmul(book_embs[book_idx], course_embs.T)
+            _, top_indices = torch.topk(similarities, k)
+            hit = int(true_course_idx in top_indices)
+            hit_rates.append(hit)
+            if hit:
+                rank = (top_indices == true_course_idx).nonzero(as_tuple=False).item() + 1
+                ndcg = 1.0 / np.log2(rank + 1)
+            else:
+                ndcg = 0.0
+            ndcgs.append(ndcg)
+    return np.mean(hit_rates), np.mean(ndcgs)
+
+
+def main_improved():
+    print("Improved Cross-Domain GNN Recommendation System")
+    print("="*60)
+    recommender = ImprovedCrossDomainRecommender(similarity_threshold=0.5)
+    books, courses, edges_bc = recommender.load_and_process_data()
+
+    print("Creating synthetic user interactions...")
+    np.random.seed(42)
+    user_book_edges, user_course_edges = [], []
+    for user_id in range(300):
+        bnum = np.random.randint(5,12)
+        cnum = np.random.randint(2,6)
+        book_ids = np.random.choice(books['bookID'], bnum, replace=False)
+        course_ids = np.random.choice(courses['courseID'], cnum, replace=False)
+        user_book_edges.extend([{'userID':user_id,'bookID':b} for b in book_ids])
+        user_course_edges.extend([{'userID':user_id,'courseID':c} for c in course_ids])
+    edges_ub = pd.DataFrame(user_book_edges)
+    edges_uc = pd.DataFrame(user_course_edges)
+
+    data = HeteroData()
+    data['book'].x = recommender.book_emb
+    data['course'].x = recommender.course_emb
+    data['user'].x = torch.randn(300,64) * 0.1
+
+    user_id_map = {uid: i for i, uid in enumerate(range(300))}
+    if len(edges_ub) > 0:
+        data['user', 'reads', 'book'].edge_index = torch.tensor([
+            [user_id_map[u] for u in edges_ub['userID']],
+            [recommender.book_id_map[b] for b in edges_ub['bookID']]
+        ], dtype=torch.long)
+    if len(edges_uc) > 0:
+        data['user', 'takes', 'course'].edge_index = torch.tensor([
+            [user_id_map[u] for u in edges_uc['userID']],
+            [recommender.course_id_map[c] for c in edges_uc['courseID']]
+        ], dtype=torch.long)
+    if len(edges_bc) > 0:
+        data['book', 'related', 'course'].edge_index = torch.tensor([
+            [recommender.book_id_map[b] for b in edges_bc['bookID']],
+            [recommender.course_id_map[c] for c in edges_bc['courseID']]
+        ], dtype=torch.long)
+        data['course', 'related', 'book'].edge_index = torch.tensor([
+            [recommender.course_id_map[c] for c in edges_bc['courseID']],
+            [recommender.book_id_map[b] for b in edges_bc['bookID']]
+        ], dtype=torch.long)
+
+    recommender.data = data
+    recommender.edges_ub = edges_ub
+    recommender.edges_uc = edges_uc
+
+    model = ImprovedHeteroRecommender(
+        hidden_channels=256,
+        out_channels=128,
+        node_types=data.node_types,
+        edge_types=data.edge_types,
+        input_dim=384
+    )
+
+    recommender.model = model
+
+    print("Training improved model...")
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=15, gamma=0.5)
+
+    model.train()
+    for epoch in range(50):
+        optimizer.zero_grad()
+        out = model(data.x_dict, data.edge_index_dict)
+        loss = 0.0
+        if len(edges_bc) > 0:
+            book_embs = out['book']
+            course_embs = out['course']
+            pos_book_idx = torch.tensor([recommender.book_id_map[b] for b in edges_bc['bookID']])
+            pos_course_idx = torch.tensor([recommender.course_id_map[c] for c in edges_bc['courseID']])
+            pos_scores = torch.sum(book_embs[pos_book_idx] * course_embs[pos_course_idx], dim=1)
+            neg_book_idx = torch.randint(0, len(books), (len(pos_book_idx),))
+            neg_course_idx = torch.randint(0, len(courses), (len(pos_course_idx),))
+            neg_scores = torch.sum(book_embs[neg_book_idx] * course_embs[neg_course_idx], dim=1)
+            loss = F.margin_ranking_loss(pos_scores, neg_scores, torch.ones_like(pos_scores), margin=0.5)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        optimizer.step()
+        scheduler.step()
+        if (epoch + 1) % 10 == 0:
+            print(f"Epoch {epoch+1}/50, Loss: {loss.item():.4f}, LR: {scheduler.get_last_lr()[0]:.6f}")
+
+    print("Training completed!")
+
+    print("\nEvaluating model...")
+    hr, ndcg = evaluate_recommendations(recommender)
+    print(f"Hit Rate@10: {hr:.4f}")
+    print(f"NDCG@10: {ndcg:.4f}")
+
+    print("\n" + "="*60)
+    print("IMPROVED RECOMMENDATIONS")
+    print("="*60)
+
+    hp_books = books[books['title'].str.contains('Harry Potter', case=False, na=False)]
+    if len(hp_books) > 0:
+        book_idx = hp_books.index[0]
+        print(f"\n📚 Book: {hp_books.iloc['title']}")
+        print(f"📋 Top 5 recommended courses:")
+        print("-" * 60)
+
+        model.eval()
+        with torch.no_grad():
+            out = model(data.x_dict, data.edge_index_dict)
+            book_emb = out['book'][book_idx]
+            course_embs = out['course']
+            similarities = torch.matmul(book_emb, course_embs.T)
+            top_indices = torch.topk(similarities, 5).indices
+
+            for i, idx in enumerate(top_indices):
+                course = courses.iloc[idx]
+                score = similarities[idx].item()
+                print(f"{i+1}. {course['course_title']}")
+                print(f"   Organization: {course['course_organization']}")
+                print(f"   Category: {course['categories']}")
+                print(f"   Similarity Score: {score:.3f}")
+                print()
+
+    return recommender
+
+
+if __name__ == "__main__":
+    recommender = main_improved()
+
+
+

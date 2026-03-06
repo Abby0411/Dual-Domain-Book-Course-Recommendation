@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Recommendations</title>
+
+    <!-- Bootstrap for styling -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <style>
+        body {
+            background: linear-gradient(135deg, #74ebd5, #ACB6E5);
+            font-family: 'Segoe UI', sans-serif;
+            min-height: 100vh;
+            margin: 0;
+            padding: 40px 15px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+
+        h2 {
+            color: #1E3C72;
+            font-weight: 700;
+            text-align: center;
+            margin-bottom: 40px;
+            font-size: 2rem;
+        }
+
+        .recommendation-container {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 25px;
+            max-width: 1000px;
+            width: 100%;
+        }
+
+        .recommendation-card {
+            background: #fff;
+            border-radius: 15px;
+            padding: 25px 30px;
+            width: 100%;
+            max-width: 420px;
+            box-shadow: 0px 6px 20px rgba(0, 0, 0, 0.2);
+            transition: transform 0.3s ease, box-shadow 0.3s ease;
+        }
+
+        .recommendation-card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0px 10px 25px rgba(0, 0, 0, 0.3);
+        }
+
+        .recommendation-card h4 {
+            color: #234078;
+            font-size: 1.3rem;
+            font-weight: 700;
+            margin-bottom: 10px;
+        }
+
+        .recommendation-card p {
+            color: #444;
+            font-size: 1rem;
+            margin-bottom: 6px;
+        }
+
+        .score {
+            color: #0b8c32;
+            font-weight: 600;
+            font-size: 1.05rem;
+        }
+
+        .type-label {
+            display: inline-block;
+            background: linear-gradient(135deg, #1E90FF, #00BFFF);
+            color: white;
+            font-size: 0.9rem;
+            font-weight: 600;
+            padding: 5px 12px;
+            border-radius: 8px;
+            margin-bottom: 10px;
+        }
+
+        .back-btn {
+            margin-top: 40px;
+            background: linear-gradient(135deg, #1E90FF, #00BFFF);
+            border: none;
+            color: white;
+            font-weight: 600;
+            font-size: 1rem;
+            padding: 12px 25px;
+            border-radius: 10px;
+            text-decoration: none;
+            transition: background 0.3s ease;
+        }
+
+        .back-btn:hover {
+            background: linear-gradient(135deg, #00BFFF, #1E90FF);
+        }
+
+        @media (max-width: 600px) {
+            .recommendation-card {
+                padding: 20px;
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <h2>📚 Recommendations for "<span style="color:#234078;">{{ review }}</span>"</h2>
+
+    <div class="recommendation-container">
+        {% for rec in recs %}
+        <div class="recommendation-card">
+            {% if rec.type == 'course' %}
+                <div class="type-label">Course</div>
+                <h4>{{ rec.title }}</h4>
+                <p><strong>Organization:</strong> {{ rec.organization }}</p>
+                <p class="score">⭐ Score: {{ rec.score }}</p>
+            {% elif rec.type == 'book' %}
+                <div class="type-label" style="background: linear-gradient(135deg, #6a11cb, #2575fc);">Book</div>
+                <h4>{{ rec.title }}</h4>
+                <p><strong>Authors:</strong> {{ rec.authors }}</p>
+                <p class="score">⭐ Score: {{ rec.score }}</p>
+            {% endif %}
+        </div>
+        {% endfor %}
+    </div>
+
+    <a href="/review" class="back-btn">⬅ Back to Review Page</a>
+</body>
+</html>

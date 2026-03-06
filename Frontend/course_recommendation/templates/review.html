@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Book Review</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <style>
+        body {
+            background: linear-gradient(135deg, #89f7fe, #66a6ff);
+            min-height: 100vh;
+            margin: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: 'Segoe UI', sans-serif;
+        }
+
+        .review-card {
+            background: #fff;
+            border-radius: 20px;
+            padding: 40px 35px;
+            width: 100%;
+            max-width: 500px;
+            box-shadow: 0px 8px 25px rgba(0, 0, 0, 0.25);
+            text-align: center;
+            transition: transform 0.3s ease;
+        }
+
+        .review-card:hover {
+            transform: scale(1.02);
+        }
+
+        h2 {
+            font-size: 2rem;
+            font-weight: bold;
+            color: #1E3C72;
+            margin-bottom: 25px;
+        }
+
+        .form-label {
+            font-size: 1rem;
+            font-weight: 600;
+            color: #333;
+            text-align: left;
+            display: block;
+            margin-bottom: 8px;
+        }
+
+        .form-control {
+            font-size: 1rem;
+            padding: 12px;
+            border-radius: 10px;
+            border: 1px solid #ccc;
+            transition: border-color 0.3s, box-shadow 0.3s;
+        }
+
+        .form-control:focus {
+            border-color: #1E90FF;
+            box-shadow: 0px 0px 6px rgba(30, 144, 255, 0.4);
+        }
+
+        textarea.form-control {
+            height: 150px;
+            resize: none;
+        }
+
+        .btn-primary {
+            background: linear-gradient(135deg, #1E90FF, #00BFFF);
+            border: none;
+            font-size: 1.1rem;
+            padding: 12px;
+            border-radius: 10px;
+            width: 100%;
+            font-weight: 600;
+            margin-top: 10px;
+            transition: background 0.3s ease;
+        }
+
+        .btn-primary:hover {
+            background: linear-gradient(135deg, #00BFFF, #1E90FF);
+        }
+
+        .alert {
+            font-size: 0.95rem;
+            margin-top: 20px;
+        }
+
+        .logout-section {
+            margin-top: 25px;
+        }
+
+        .btn-danger {
+            padding: 10px 20px;
+            border-radius: 10px;
+            font-weight: 600;
+        }
+
+        .btn-link {
+            text-decoration: none;
+            color: #1E90FF;
+            font-weight: 600;
+        }
+
+        .btn-link:hover {
+            text-decoration: underline;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="review-card">
+        <h2>📖 Submit Your Request for Recommendations</h2>
+
+        <!-- Review text form -->
+        <form method="POST" action="/review">
+            <div class="form-group text-start">
+                <label class="form-label">Your Review</label>
+                <textarea name="review" class="form-control" placeholder="Type your book here..." required></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary">Get Course Recommendations</button>
+        </form>
+
+        <!-- OR section -->
+        <div class="mt-4 mb-3 text-center text-muted fw-semibold">
+            <span>— OR —</span>
+        </div>
+
+        <!-- Title-based recommendation form -->
+        <form method="post" action="{{ url_for('review') }}">
+            <div class="form-group text-start">
+                <label for="review" class="form-label"> Course Title</label>
+                <input type="text" class="form-control" id="review" name="review" placeholder="Enter course title" required>
+            </div>
+            <button type="submit" class="btn btn-primary">Get Recommendations</button>
+        </form>
+
+        {% if error %}
+        <div class="alert alert-danger text-center" role="alert">
+            {{ error }}
+        </div>
+        {% endif %}
+
+        <!-- Logout Section -->
+        <div class="logout-section">
+            <a href="{{ url_for('logout') }}" class="btn btn-danger w-100">Logout</a>
+        </div>
+    </div>
+</body>
+</html>
